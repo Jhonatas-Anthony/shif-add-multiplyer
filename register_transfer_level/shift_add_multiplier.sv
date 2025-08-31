@@ -1,180 +1,204 @@
-// module shift_add_multiplier (
-//     input  logic        clk,
-//     input  logic        rst,
-//     input  logic        start,         // inicia operação
-//     input  logic [7:0]  A_in,          // multiplicando (M)
-//     input  logic [7:0]  B_in,          // multiplicador (Q inicial)
-//     output logic [15:0] result_out,
-//     output logic        end_operation
-// );
+/**
+ * Título: Multiplicador Shift-Add (8x8 -> 16 bits)
+ *
+ * Descrição:
+ * Implementa multiplicação síncrona de dois números sem sinal de 8 bits 
+ * usando o algoritmo Shift-Add.
+ *
+ * Funcionamento:
+ * 1. Carrega multiplicando (B) e multiplicador (Q).
+ * 2. Inicializa acumulador (A) em zero.
+ * 3. Executa 8 iterações:
+ *    a) Se o bit menos significativo (LSB) de Q = 1 → soma A + B.
+ *    b) Desloca {A, Q} uma posição à direita (A >> 1, Q >> 1 com carry).
+ * 4. Após 8 ciclos, o resultado final = concatenação {A, Q}.
+ *
+ * Componentes:
+ * - Registradores de deslocamento: A, B, Q
+ * - ULA de 8 bits para soma condicional
+ * - Contador de iterações (8 ciclos)
+ * - FSM (máquina de estados): LOAD → ADD → SHIFT → DONE
+ */
 
-//     // ------------------------------
-//     // Estados da FSM
-//     // ------------------------------
-//     typedef enum logic [1:0] {IDLE, LOAD, PROCESS, DONE} state_t;
-//     state_t current_state, next_state;
+module shift_add_multiplier (
+        input  logic        clk,                    // Clock do sistema (borda de subida)
+        input  logic        rst,                    // Reset assíncrono (ativo alto)
+        input  logic [7:0]  multiplicand,           // Valor a ser multiplicado (B)
+        input  logic [7:0]  multiplier,             // Multiplicador (Q inicial)
+        output logic [15:0] product,                // Resultado final de 16 bits
+        output logic        done                    // Sinaliza o fim da operação
+    );
 
-//     // Fase interna do PROCESS:
-//     // 0 = soma condicional, 1 = shift + decremento
-//     logic phase, next_phase;
+    // # Registradores de deslocamento # //
+    // --------------------------------- //
+    logic [7:0] A_in,   B_in,   Q_in;
+    logic [7:0] A_out,  B_out,  Q_out;
+    logic [1:0] A_ctrl, B_ctrl, Q_ctrl;
 
-//     // Controle dos registradores
-//     logic [1:0] reg_a_ctrl, reg_b_ctrl, reg_q_ctrl;
+    logic       A_shift_in,     B_shift_in,     Q_shift_in;
+    logic       A_shift_out,    B_shift_out,    Q_shift_out;
 
-//     // Sinais do datapath
-//     logic [7:0] reg_a_out, reg_b_out, reg_q_out;
-//     logic [7:0] ula_f;
-//     logic [7:0] q_next_val;
+    shift_register #(.N(8)) regA (
+                       .clk(clk),           .rst(rst),
+                       .ctrl(A_ctrl),       .parallel_in(A_in),
+                       .ser_in(A_shift_in), .parallel_out(A_out),
+                       .ser_out(A_shift_out)
+                   );
 
-//     // Contador (4 bits suficientes para 8 ciclos)
-//     logic counter_load, counter_en;
-//     logic [3:0] counter_out;
-//     logic counter_end;
+    shift_register #(.N(8)) regB (
+                       .clk(clk),           .rst(rst),
+                       .ctrl(B_ctrl),       .parallel_in(B_in),
+                       .ser_in(B_shift_in), .parallel_out(B_out),
+                       .ser_out(B_shift_out)
+                   );
 
-//     // ------------------------------
-//     // Instanciação do Datapath
-//     // ------------------------------
+    shift_register #(.N(8)) regQ (
+                       .clk(clk),           .rst(rst),
+                       .ctrl(Q_ctrl),       .parallel_in(Q_in),
+                       .ser_in(Q_shift_in), .parallel_out(Q_out),
+                       .ser_out(Q_shift_out)
+                   );
 
-//     // Registrador A: mantém o multiplicando
-//     shift_register #(8) reg_a (
-//         .clk(clk),
-//         .rst(rst),
-//         .ctrl(reg_a_ctrl),
-//         .parallel_in(A_in),
-//         .ser_in(1'b0),
-//         .parallel_out(reg_a_out),
-//         .ser_out()
-//     );
+    // ---------------------------------------
 
-//     // Registrador B: multiplicador (parte baixa do produto)
-//     // Shift conjunto {Q,B} >> 1
-//     shift_register #(8) reg_b (
-//         .clk(clk),
-//         .rst(rst),
-//         .ctrl(reg_b_ctrl),
-//         .parallel_in(B_in),
-//         .ser_in(reg_q_out[0]),
-//         .parallel_out(reg_b_out),
-//         .ser_out()
-//     );
+    // # Contador de iterações (8 ciclos) # //
+    // ------------------------------------ //
+    logic [7:0] cnt_data_in, cnt_data_out;
 
-//     // Registrador Q: parte alta do produto
-//     shift_register #(8) reg_q (
-//         .clk(clk),
-//         .rst(rst),
-//         .ctrl(reg_q_ctrl),
-//         .parallel_in(q_next_val),
-//         .ser_in(1'b0), // ao deslocar, entra 0 no MSB
-//         .parallel_out(reg_q_out),
-//         .ser_out()
-//     );
+    logic       cnt_load, cnt_en, cnt_dir;
+    logic       cnt_end;
 
-//     // ULA: Q + A
-//     ula_8bits ula (
-//         .a(reg_a_out),
-//         .b(reg_q_out),
-//         .s(4'b1001), // soma
-//         .m(1'b0),
-//         .c_in(1'b0),
-//         .b_in(1'b0),
-//         .f(ula_f),
-//         .c_out(),
-//         .b_out(),
-//         .a_eq_b()
-//     );
+    counter #(.N(8)) iter_cnt (
+                .clk(clk),                  .rst(rst),
+                .load(cnt_load),            .en(cnt_en),
+                .up_down(cnt_dir),          .data_in(cnt_data_in),
+                .data_out(cnt_data_out),    .end_flag(cnt_end)
+            );
 
-//     // Contador (número de bits)
-//     counter #(4) counter (
-//         .clk(clk),
-//         .rst(rst),
-//         .load(counter_load),
-//         .en(counter_en),
-//         .up_down(1'b0),   // sempre decrementa
-//         .data_in(4'd8),   // 8 ciclos
-//         .data_out(counter_out),
-//         .end_count(counter_end)
-//     );
+    // ------------------------------------------
 
-//     // ------------------------------
-//     // Lógica sequencial (estado, fase, saída)
-//     // ------------------------------
-//     always_ff @(posedge clk or posedge rst) begin
-//         if (rst) begin
-//             current_state <= IDLE;
-//             phase <= 1'b0;
-//         end else begin
-//             current_state <= next_state;
-//             phase <= next_phase;
-//         end
-//     end
+    // # ULA de 8 bits para soma condicional # //
+    // --------------------------------------- //
+    logic [7:0] sum_result, addend;
 
-//     // Registradores de saída
-//     always_ff @(posedge clk or posedge rst) begin
-//         if (rst) begin
-//             result_out     <= 16'd0;
-//             end_operation  <= 1'b0;
-//         end else if (current_state == DONE) begin
-//             result_out     <= {reg_q_out, reg_b_out};
-//             end_operation  <= 1'b1;
-//         end else begin
-//             end_operation  <= 1'b0;
-//         end
-//     end
+    logic       c_out;
 
-//     // ------------------------------
-//     // Lógica combinacional (FSM + datapath)
-//     // ------------------------------
-//     always_comb begin
-//         // defaults
-//         next_state      = current_state;
-//         next_phase      = phase;
-//         reg_a_ctrl      = 2'b00;
-//         reg_b_ctrl      = 2'b00;
-//         reg_q_ctrl      = 2'b00;
-//         counter_load    = 1'b0;
-//         counter_en      = 1'b0;
-//         q_next_val      = reg_q_out;
+    assign addend = Q_out[0] ? B_out : 8'd0;
 
-//         case (current_state)
-//             IDLE: begin
-//                 if (start) next_state = LOAD;
-//             end
+    ula_8bits alu (
+                  .a(A_out),    .b(addend),
+                  .s(4'b1001),  .m(1'b0),
+                  .c_in(1'b0),  .f(sum_result),
+                  .c_out(c_out)
+              );
 
-//             LOAD: begin
-//                 // carrega A, B e zera Q
-//                 reg_a_ctrl   = 2'b11;
-//                 reg_b_ctrl   = 2'b11;
-//                 reg_q_ctrl   = 2'b11;
-//                 q_next_val   = 8'd0;
-//                 counter_load = 1'b1;
-//                 next_state   = PROCESS;
-//                 next_phase   = 1'b0;
-//             end
+    // ---------------------------------
 
-//             PROCESS: begin
-//                 if (phase == 1'b0) begin
-//                     // fase 0: soma condicional
-//                     if (reg_b_out[0]) begin
-//                         q_next_val = ula_f;
-//                         reg_q_ctrl = 2'b11; // Q <- A+Q
-//                     end
-//                     next_phase = 1'b1;
-//                 end else begin
-//                     // fase 1: shift {Q,B} >> 1 + decremento
-//                     reg_q_ctrl = 2'b01;
-//                     reg_b_ctrl = 2'b01;
-//                     counter_en = 1'b1;
-//                     next_phase = 1'b0;
+    // # FSM - Finite State Machine # //
+    // ------------------------------ //
+    typedef enum logic [2:0] {
+                S_LOAD  = 3'd0,
+                S_ADD   = 3'd1,
+                S_SHIFT = 3'd2,
+                S_DONE  = 3'd3
+            } state_t;
 
-//                     if (counter_end)
-//                         next_state = DONE;
-//                 end
-//             end
+    state_t state, next_state;
 
-//             DONE: begin
-//                 if (!start) next_state = IDLE;
-//             end
-//         endcase
-//     end
+    logic carry_reg;
 
-// endmodule
+    always @* begin
+        A_ctrl = 2'b00;
+        B_ctrl = 2'b00;
+        Q_ctrl = 2'b00;
+
+        A_in = '0;
+        B_in = '0;
+        Q_in = '0;
+
+        cnt_load = 1'b0;
+        cnt_en = 1'b0;
+        cnt_dir = 1'b0;
+        cnt_data_in = '0;
+
+        A_shift_in = 1'b0;
+        Q_shift_in = 1'b0;
+        B_shift_in = 1'b0;
+
+        case (state)
+            // Carregamento inicial
+            S_LOAD: begin
+                A_ctrl = 2'b11;
+                A_in = 8'd0;                // A ← 0
+
+                B_ctrl = 2'b11;
+                B_in = multiplicand;        // B ← multiplicando
+
+                Q_ctrl = 2'b11;
+                Q_in = multiplier;          // Q ← multiplicador
+
+                cnt_load = 1'b1;
+                cnt_data_in = 8'd8;         // contador ← 8
+            end
+
+            // Soma condicional (Q0 ? A+B : A)
+            S_ADD: begin
+                A_ctrl = 2'b11;
+                A_in = sum_result;
+            end
+
+            // Deslocamento
+            S_SHIFT: begin
+                A_ctrl = 2'b01;
+                Q_ctrl = 2'b01;
+                A_shift_in = carry_reg;
+                Q_shift_in = A_shift_out;
+                cnt_en = 1'b1;
+                cnt_dir = 1'b0;
+            end
+
+            // Fim
+            S_DONE: begin
+                // hold
+            end
+        endcase
+    end
+
+    always @* begin
+        next_state = state;
+        case (state)
+            S_LOAD:
+                next_state = S_ADD;
+            S_ADD:
+                next_state = S_SHIFT;
+            S_SHIFT: begin
+                if (cnt_data_out == 8'd1)
+                    next_state = S_DONE;
+                else
+                    next_state = S_ADD;
+            end
+            S_DONE:
+                next_state = S_DONE;
+            default:
+                next_state = S_LOAD;
+        endcase
+    end
+
+    always_ff @(posedge clk or posedge rst) begin
+        if (rst) begin
+            state <= S_LOAD;
+            carry_reg <= 1'b0;
+        end
+        else begin
+            state <= next_state;
+            if (state == S_ADD)
+                carry_reg <= c_out;     // guarda carry da soma
+            else if (state == S_SHIFT)
+                carry_reg <= 1'b0;      // limpa após uso
+        end
+    end
+
+    assign product  =    {A_out, Q_out};
+    assign done     =    (state == S_DONE);
+
+endmodule
